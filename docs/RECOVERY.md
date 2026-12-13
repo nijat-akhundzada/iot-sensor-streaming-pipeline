@@ -1,49 +1,28 @@
-# Crash Recovery Demonstration
+# Recovery and Repeated Replay
 
-## What Was Tested
+The integration test uses real Kafka and PostgreSQL and a 304-record file. It includes two identical invalid JSON lines at different positions, one invalid UTF-8 line, and one blank line. The test compares the first pass with independent Pandas expectations, publishes the same file again at new Kafka offsets, then uses a fresh topic and consumer group for the crash run. [Integration test](../tests/integration/test_pipeline_integration.py), [Verifier](../src/iot_pipeline/verify.py)
 
-The automated integration test [test_pipeline_integration.py](../tests/integration/test_pipeline_integration.py) verifies two runs against live Kafka (`apache/kafka:3.9.0`) and PostgreSQL (`postgres:16-alpine`):
+## Reproduce
 
-1. **Clean uninterrupted run** (`300` events, `seed=42`, `late_rate=0.08`, `malformed_rate=0.03`).
-2. **Crash-and-recover run** on a fresh topic/group:
-   - Consumer runs with `SIMULATE_CRASH_AFTER_COMMIT_AT=50`, triggering `os._exit(137)` **after** `conn.commit()` succeeds and **before** `consumer.commit(message=msg, asynchronous=False)`.
-   - Test asserts exit code `137`.
-   - Consumer restarts with `SIMULATE_CRASH_AFTER_COMMIT_AT=0` (with `session.timeout.ms=6000` and `heartbeat.interval.ms=2000` so Kafka rebalances promptly after the hard kill).
-   - Test asserts `duplicates_skipped >= 1` (proving Kafka redelivered the uncommitted offset and PostgreSQL `processed_events` deduplicated it).
-   - Test asserts `clean_df.equals(crash_df)`, identical `late_events` count, identical `dead_letter_events` count, and zero mismatches against independent Pandas verification (`verify.py`).
+Start Kafka and PostgreSQL and run against a disposable database. The test resets the result tables between its clean and crash runs.
 
-## Actual Output
-
-```text
-$ .venv/bin/pytest -v -m integration
-============================= test session starts ==============================
-platform darwin -- Python 3.12.11, pytest-8.4.2, pluggy-1.7.0
-rootdir: <repo>
-configfile: pyproject.toml
-testpaths: tests
-collecting ... collected 24 items / 23 deselected / 1 selected
-
-tests/integration/test_pipeline_integration.py .                         [100%]
-
-====================== 1 passed, 23 deselected in 25.47s =======================
+```bash
+docker compose up -d --wait kafka postgres
+docker compose exec -T postgres createdb -U iot_user iot_recovery
+POSTGRES_DB=iot_recovery uv run pytest -s -m integration
 ```
 
-## Full Docker Compose Verification
+## Observed results
 
 ```text
-$ REPLAY_SPEED=0.0 docker compose up -d consumer producer
-$ docker compose ps
-NAME                                       IMAGE                                    COMMAND                  SERVICE    STATUS
-iot-sensor-streaming-pipeline-consumer-1   iot-sensor-streaming-pipeline-consumer   "iot-consume"            consumer   Up (healthy)
-iot-sensor-streaming-pipeline-kafka-1      apache/kafka:3.9.0                       "/__cacert_entrypoin…"   kafka      Up (healthy)
-iot-sensor-streaming-pipeline-postgres-1   postgres:16-alpine                       "docker-entrypoint.s…"   postgres   Up (healthy)
-
-$ .venv/bin/iot-verify --replay-file data/events.jsonl
-Expected: windows=125, late=16, dead_letter=9, duplicates_skipped=0
-Actual:   windows=125, late=16, dead_letter=9
-VERIFICATION PASSED: PostgreSQL matches independent Pandas recomputation exactly.
+First pass: windows=65, late=12, dead_letter=13
+Repeated replay: 304 duplicates
+Crash: exit=137 after DB commit at Kafka offset 49
+Recovery: 255 records, 1 duplicate, matches clean run
 ```
 
-## Finding Fixed During Live Testing
+The two identical invalid JSON lines each generated a dead letter on the first pass. Replaying the file kept every window row and the late and dead-letter totals unchanged. On restart, Kafka redelivered offset 49, and the consumer skipped it using its committed deduplication state. The other 254 records completed successfully. Recovered window keys, counts, sums, and averages matched the clean run exactly, and late and dead-letter totals matched the independent verifier.
 
-On the first integration run, the restarted consumer waited on Kafka's default 45-second `session.timeout.ms` before rebalancing the single partition from the hard-killed consumer (`os._exit(137)` sends no `LeaveGroupRequest`). Setting `session.timeout.ms=6000` and `heartbeat.interval.ms=2000` in [consumer.py](../src/iot_pipeline/consumer.py#L102-L111) enabled fast rebalance and deterministic duplicate replay recovery.
+The crash hook in `run_consumer` calls `os._exit(137)` after the PostgreSQL commit and before the synchronous Kafka commit. On startup, the consumer reloads the committed watermark and open accumulators. The dead-letter table stores replay identities independently of the valid-event ledger. Existing quarantined items without replay headers retain their original Kafka-coordinate identities. [Consumer](../src/iot_pipeline/consumer.py), [Persistence](../src/iot_pipeline/db.py), [Migration](../migrations/002_separate_dead_letter_identity.sql)
+
+The fresh-clone Compose run also replayed its default 600-record file twice. Kafka's committed and end offsets both reached 1,200 with zero lag. Pandas matched 125 windows, 18 late records, and 12 dead letters before and after the second publish.
