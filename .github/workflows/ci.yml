@@ -30,3 +30,32 @@ jobs:
 
       - name: Run unit tests
         run: uv run pytest -m "not integration"
+
+  kafka-postgres-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen --dev
+
+      - name: Start Kafka and PostgreSQL
+        run: docker compose up -d --wait --wait-timeout 120 kafka postgres
+
+      - name: Verify recovery and repeated replay
+        run: uv run pytest -s -m integration
+
+      - name: Print service logs on failure
+        if: failure()
+        run: docker compose logs kafka postgres
+
+      - name: Stop test services
+        if: always()
+        run: docker compose down -v
