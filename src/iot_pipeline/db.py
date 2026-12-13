@@ -182,6 +182,7 @@ def persist_dead_letter(
                 failure_reason.replace("\x00", "\\u0000")
                 .encode("utf-8", "backslashreplace")
                 .decode(),
+                f"__invalid__:{kafka_topic}:{kafka_partition}:{kafka_offset}",
             ),
         )
         inserted = cur.fetchone() is not None
