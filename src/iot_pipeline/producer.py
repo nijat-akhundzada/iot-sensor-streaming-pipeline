@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import time
@@ -20,9 +21,13 @@ logger = logging.getLogger(__name__)
 
 def ensure_topic(bootstrap_servers: str, topic: str, num_partitions: int = 1) -> None:
     """Create the Kafka topic with the configured partition count if it does not exist."""
+    if num_partitions != 1:
+        raise ValueError("Replay requires exactly one Kafka partition")
     admin = AdminClient({"bootstrap.servers": bootstrap_servers})
     metadata = admin.list_topics(timeout=10)
     if topic in metadata.topics:
+        if len(metadata.topics[topic].partitions) != 1:
+            raise ValueError(f"Topic {topic} must have exactly one partition")
         return
 
     new_topic = NewTopic(topic=topic, num_partitions=num_partitions, replication_factor=1)
@@ -36,26 +41,38 @@ def ensure_topic(bootstrap_servers: str, topic: str, num_partitions: int = 1) ->
                 raise
 
 
-def _extract_message_key(line: str) -> bytes | None:
+def _extract_message_key(line: bytes) -> bytes | None:
     """Use sensor_id as the Kafka message key so per-sensor events stay ordered."""
     try:
         parsed = json.loads(line)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return b"__malformed__"
     if isinstance(parsed, dict) and isinstance(parsed.get("sensor_id"), str):
-        return parsed["sensor_id"].encode("utf-8")
+        return parsed["sensor_id"].encode("utf-8", errors="backslashreplace")
     return b"__malformed__"
 
 
-def _extract_event_epoch(line: str) -> float | None:
+def _extract_event_epoch(line: bytes) -> float | None:
     try:
         parsed = json.loads(line)
         ts = parsed.get("event_time")
         if isinstance(ts, str):
-            return datetime.fromisoformat(ts).timestamp()
-    except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
+            event_time = datetime.fromisoformat(ts)
+            if event_time.tzinfo is not None:
+                return event_time.timestamp()
+    except (ValueError, OverflowError, OSError, RecursionError, AttributeError):
         return None
     return None
+
+
+def compute_replay_record_id(file_digest: str, line_index: int) -> str:
+    """Build a stable replay-record identity from stream digest and line position.
+
+    - Replaying the same JSONL file produces identical IDs even at new Kafka offsets.
+    - Two distinct lines in the same file with identical malformed content get
+      different line_index values and are NOT collapsed.
+    """
+    return f"__replay__:{file_digest}:{line_index}"
 
 
 def replay_file_to_kafka(
@@ -68,12 +85,9 @@ def replay_file_to_kafka(
 ) -> tuple[int, float]:
     """Replay every line from replay_file into Kafka in exact file order.
 
-    Args:
-        replay_speed: Multiplier relative to event time (e.g. 60.0 replays 1 hour
-            of event time in 1 minute). Set to 0.0 to replay as fast as possible.
-
-    Returns:
-        (published_count, elapsed_seconds)
+    Attaches a stable `record_id` header derived from the file byte hash
+    and 0-based line index so malformed records deduplicate cleanly across repeated
+    replays without collapsing distinct identical lines.
     """
     ensure_topic(bootstrap_servers, topic, num_partitions=num_partitions)
 
@@ -86,7 +100,9 @@ def replay_file_to_kafka(
         }
     )
 
-    lines = [line for line in replay_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    contents = replay_file.read_bytes()
+    lines = contents.splitlines()
+    file_digest = hashlib.sha256(contents).hexdigest()
     delivered = 0
     errors: list[str] = []
 
@@ -100,7 +116,7 @@ def replay_file_to_kafka(
     prev_epoch: float | None = None
     start = time.perf_counter()
 
-    for line in lines:
+    for line_index, line in enumerate(lines):
         if replay_speed > 0.0:
             epoch = _extract_event_epoch(line)
             if epoch is not None and prev_epoch is not None:
@@ -111,10 +127,12 @@ def replay_file_to_kafka(
                 prev_epoch = epoch
 
         key = _extract_message_key(line)
+        record_id = compute_replay_record_id(file_digest, line_index)
         producer.produce(
             topic=topic,
             key=key,
-            value=line.encode("utf-8"),
+            value=line,
+            headers=[("record_id", record_id.encode("utf-8"))],
             on_delivery=_on_delivery,
         )
         producer.poll(0)
