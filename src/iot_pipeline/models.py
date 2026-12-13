@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
-import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -23,23 +23,41 @@ class SensorEvent(BaseModel):
     event_time: datetime
     temperature_c: float
 
+    @field_validator("event_id")
+    @classmethod
+    def require_safe_event_id(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("event_id must not contain NUL")
+        value.encode("utf-8")
+        return value
+
+    @field_validator("event_time", mode="before")
+    @classmethod
+    def parse_event_time(cls, value: Any) -> datetime:
+        if isinstance(value, datetime):
+            return value
+        if not isinstance(value, str):
+            raise ValueError("event_time must be an ISO-8601 string")
+        return datetime.fromisoformat(value.strip())
+
+    @field_validator("temperature_c", mode="before")
+    @classmethod
+    def require_numeric_temperature(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("temperature_c must be a JSON number")
+        if not MIN_TEMPERATURE_C <= value <= MAX_TEMPERATURE_C:
+            raise ValueError("temperature_c is outside its finite range")
+        return value
+
     @field_validator("event_time")
     @classmethod
     def ensure_utc_timezone(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("event_time must include a timezone offset (e.g. Z or +00:00)")
-        return value.astimezone(UTC)
-
-    @field_validator("temperature_c")
-    @classmethod
-    def validate_temperature(cls, value: float) -> float:
-        if not math.isfinite(value):
-            raise ValueError("temperature_c must be finite")
-        if value < MIN_TEMPERATURE_C or value > MAX_TEMPERATURE_C:
-            raise ValueError(
-                f"temperature_c must be between {MIN_TEMPERATURE_C} and {MAX_TEMPERATURE_C}"
-            )
-        return float(value)
+        try:
+            return value.astimezone(UTC)
+        except OverflowError as exc:
+            raise ValueError("event_time is outside the UTC datetime range") from exc
 
 
 @dataclass(frozen=True)
@@ -65,8 +83,8 @@ def validate_raw_payload(raw_payload: str | bytes) -> EventValidationResult:
 
     try:
         parsed = json.loads(text)
-    except json.JSONDecodeError as exc:
-        return EventValidationResult(event=None, failure_reason=f"invalid_json: {exc.msg}")
+    except (ValueError, RecursionError) as exc:
+        return EventValidationResult(event=None, failure_reason=f"invalid_json: {exc}")
 
     if not isinstance(parsed, dict):
         return EventValidationResult(

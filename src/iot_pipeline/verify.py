@@ -1,22 +1,30 @@
 """Independent Pandas verification script.
 
-Recomputes tumbling-window aggregates, late events, and dead-letter counts
-directly from the JSONL replay file in exact replay order (without reusing
-TumblingWindowAggregator), and compares them against PostgreSQL.
+Intentionally does NOT import application validation (models.py) or windowing
+(windowing.py) logic. Re-parses, validates, deduplicates, applies the watermark
+rule, and aggregates directly from the JSONL replay file in exact replay order
+using Pandas, then compares against PostgreSQL.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import math
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
+import psycopg
 
 from iot_pipeline.config import PipelineSettings
-from iot_pipeline.db import connect
-from iot_pipeline.models import validate_raw_payload
+
+_EXPECTED_KEYS = {"event_id", "sensor_id", "event_time", "temperature_c"}
+_SENSOR_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
+_MIN_TEMP_C = -50.0
+_MAX_TEMP_C = 100.0
 
 
 @dataclass(frozen=True)
@@ -29,6 +37,58 @@ class ExpectedResults:
     duplicates_skipped: int
 
 
+def _independent_validate(raw_line: str | bytes) -> tuple[str, str, datetime, float] | None:
+    """Independently validate one raw JSONL line without using Pydantic/models.py."""
+    try:
+        parsed = json.loads(raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line)
+    except (ValueError, RecursionError):
+        return None
+
+    if not isinstance(parsed, dict) or set(parsed.keys()) != _EXPECTED_KEYS:
+        return None
+
+    event_id = parsed["event_id"]
+    sensor_id = parsed["sensor_id"]
+    event_time_raw = parsed["event_time"]
+    temperature_raw = parsed["temperature_c"]
+
+    if not isinstance(event_id, str):
+        return None
+    event_id = event_id.strip()
+    if not (1 <= len(event_id) <= 128) or "\x00" in event_id:
+        return None
+    try:
+        event_id.encode("utf-8")
+    except UnicodeError:
+        return None
+
+    if not isinstance(sensor_id, str):
+        return None
+    sensor_id = sensor_id.strip()
+    if not (1 <= len(sensor_id) <= 64) or not _SENSOR_ID_PATTERN.fullmatch(sensor_id):
+        return None
+
+    if not isinstance(event_time_raw, str):
+        return None
+    try:
+        parsed_time = datetime.fromisoformat(event_time_raw.strip())
+    except ValueError:
+        return None
+    if parsed_time.tzinfo is None or parsed_time.utcoffset() is None:
+        return None
+    try:
+        event_time = parsed_time.astimezone(UTC)
+    except OverflowError:
+        return None
+
+    if isinstance(temperature_raw, bool) or not isinstance(temperature_raw, (int, float)):
+        return None
+    if not (_MIN_TEMP_C <= temperature_raw <= _MAX_TEMP_C):
+        return None
+
+    return event_id, sensor_id, event_time, float(temperature_raw)
+
+
 def compute_expected_from_replay(
     replay_file: Path,
     *,
@@ -36,7 +96,7 @@ def compute_expected_from_replay(
     allowed_lateness_seconds: int,
 ) -> ExpectedResults:
     """Recompute expected counts and averages using Pandas directly on replay order."""
-    lines = [line for line in replay_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    lines = replay_file.read_bytes().splitlines()
 
     watermark: datetime | None = None
     allowed_lateness = timedelta(seconds=allowed_lateness_seconds)
@@ -48,18 +108,18 @@ def compute_expected_from_replay(
     duplicates_skipped = 0
 
     for raw_line in lines:
-        result = validate_raw_payload(raw_line)
-        if result.event is None:
+        validated = _independent_validate(raw_line)
+        if validated is None:
             dead_letter_count += 1
             continue
 
-        ev = result.event
-        if ev.event_id in seen_event_ids:
+        event_id, sensor_id, event_time, temperature_c = validated
+        if event_id in seen_event_ids:
             duplicates_skipped += 1
             continue
-        seen_event_ids.add(ev.event_id)
+        seen_event_ids.add(event_id)
 
-        epoch_s = int(ev.event_time.timestamp())
+        epoch_s = math.floor(event_time.timestamp())
         start_epoch = (epoch_s // window_size_seconds) * window_size_seconds
         window_start = datetime.fromtimestamp(start_epoch, tz=UTC)
         window_end = window_start + timedelta(seconds=window_size_seconds)
@@ -68,15 +128,15 @@ def compute_expected_from_replay(
             late_count += 1
             continue
 
-        if watermark is None or ev.event_time > watermark:
-            watermark = ev.event_time
+        if watermark is None or event_time > watermark:
+            watermark = event_time
 
         accepted_rows.append(
             {
-                "sensor_id": ev.sensor_id,
+                "sensor_id": sensor_id,
                 "window_start": window_start,
                 "window_end": window_end,
-                "temperature_c": ev.temperature_c,
+                "temperature_c": temperature_c,
             }
         )
 
@@ -114,7 +174,7 @@ def compute_expected_from_replay(
 
 def fetch_actual_from_postgres(dsn: str) -> tuple[pd.DataFrame, int, int]:
     """Load window_aggregates, late_events count, and dead_letter_events count."""
-    conn = connect(dsn)
+    conn = psycopg.connect(dsn)
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -191,13 +251,14 @@ def compare_results(
             or e["window_start"] != a["window_start"]
             or e["window_end"] != a["window_end"]
             or int(e["event_count"]) != int(a["event_count"])
-            or abs(float(e["avg_temperature"]) - float(a["avg_temperature"])) > atol
+            or not math.isclose(e["temp_sum"], a["temp_sum"], rel_tol=0, abs_tol=atol)
+            or not math.isclose(e["avg_temperature"], a["avg_temperature"], rel_tol=0, abs_tol=atol)
         ):
             mismatches.append(
                 f"row {idx} mismatch: expected=({e['sensor_id']}, {e['window_start']}, "
-                f"count={e['event_count']}, avg={e['avg_temperature']:.6f}) vs "
+                f"count={e['event_count']}, sum={e['temp_sum']:.6f}, avg={e['avg_temperature']:.6f}) vs "
                 f"actual=({a['sensor_id']}, {a['window_start']}, "
-                f"count={a['event_count']}, avg={a['avg_temperature']:.6f})"
+                f"count={a['event_count']}, sum={a['temp_sum']:.6f}, avg={a['avg_temperature']:.6f})"
             )
             if len(mismatches) >= 10:
                 break
@@ -233,7 +294,9 @@ def main() -> None:
             print(f"  - {item}")
         raise SystemExit(1)
 
-    print("VERIFICATION PASSED: PostgreSQL matches independent Pandas recomputation exactly.")
+    print(
+        "VERIFICATION PASSED: PostgreSQL matches independent Pandas recomputation within the configured tolerance."
+    )
 
 
 if __name__ == "__main__":

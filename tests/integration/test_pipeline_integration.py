@@ -37,7 +37,7 @@ def _reset_tables(dsn: str, migrations_dir: Path) -> None:
 
 
 @pytest.mark.integration
-def test_end_to_end_pipeline_and_crash_recovery(tmp_path: Path):
+def test_end_to_end_repeated_replay_and_crash_recovery(tmp_path: Path):
     base = PipelineSettings.from_env()
     suffix = int(time.time() * 1000)
     replay_file = tmp_path / "events.jsonl"
@@ -52,11 +52,19 @@ def test_end_to_end_pipeline_and_crash_recovery(tmp_path: Path):
         window_size_seconds=base.window.window_size_seconds,
         allowed_lateness_seconds=base.window.allowed_lateness_seconds,
     )
+    # Append two DISTINCT lines with identical malformed JSON content.
+    # Both must be stored as separate dead letters on first replay, and NEITHER
+    # may be duplicated when the exact same file is replayed at new Kafka offsets.
+    lines.append("{not valid json")
+    lines.append("{not valid json")
     write_events_jsonl(replay_file, lines)
+    with replay_file.open("ab") as stream:
+        stream.write(b"\xff\n\n")
+    line_count = len(lines) + 2
     assert stats.valid_late_beyond_allowance > 0
     assert stats.malformed > 0
 
-    # --- 1. Clean uninterrupted run ---
+    # --- 1. Clean uninterrupted run + repeated replay at new Kafka offsets ---
     clean_topic = f"iot.test.clean.{suffix}"
     clean_group = f"iot-test-clean-{suffix}"
     clean_settings = PipelineSettings(
@@ -84,7 +92,7 @@ def test_end_to_end_pipeline_and_crash_recovery(tmp_path: Path):
         num_partitions=1,
         replay_speed=0.0,
     )
-    run_consumer(clean_settings, max_messages=len(lines), idle_exit_seconds=10.0)
+    run_consumer(clean_settings, max_messages=line_count, idle_exit_seconds=10.0)
 
     expected = compute_expected_from_replay(
         replay_file,
@@ -92,7 +100,29 @@ def test_end_to_end_pipeline_and_crash_recovery(tmp_path: Path):
         allowed_lateness_seconds=clean_settings.window.allowed_lateness_seconds,
     )
     clean_df, clean_late, clean_dead = fetch_actual_from_postgres(clean_settings.postgres_dsn)
+    assert clean_dead == stats.malformed + 4
     assert compare_results(expected, clean_df, clean_late, clean_dead) == []
+
+    # Replay the exact same file again into the SAME topic (new Kafka offsets).
+    replay_file_to_kafka(
+        bootstrap_servers=clean_settings.kafka_bootstrap_servers,
+        topic=clean_topic,
+        replay_file=replay_file,
+        num_partitions=1,
+        replay_speed=0.0,
+    )
+    replay_stats = run_consumer(clean_settings, max_messages=line_count, idle_exit_seconds=10.0)
+    assert replay_stats["duplicates_skipped"] == line_count
+    assert replay_stats["accepted"] == 0
+    assert replay_stats["late"] == 0
+    assert replay_stats["dead_letter"] == 0
+
+    replayed_df, replayed_late, replayed_dead = fetch_actual_from_postgres(
+        clean_settings.postgres_dsn
+    )
+    assert replayed_late == clean_late
+    assert replayed_dead == clean_dead
+    assert replayed_df.equals(clean_df)
 
     # --- 2. Crash AFTER DB commit and BEFORE Kafka offset commit, then recover ---
     crash_topic = f"iot.test.crash.{suffix}"
@@ -126,8 +156,10 @@ def test_end_to_end_pipeline_and_crash_recovery(tmp_path: Path):
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
-    assert proc.returncode == 137
+    assert proc.returncode == 137, proc.stderr
+    assert "at offset=49" in proc.stderr
 
     recover_settings = PipelineSettings(
         student_name=base.student_name,
@@ -146,8 +178,15 @@ def test_end_to_end_pipeline_and_crash_recovery(tmp_path: Path):
         migrations_dir=base.migrations_dir,
         simulate_crash_after_commit_at=0,
     )
-    recovery_stats = run_consumer(recover_settings, idle_exit_seconds=15.0)
-    assert recovery_stats["duplicates_skipped"] >= 1
+    recovery_stats = run_consumer(
+        recover_settings, max_messages=line_count - 49, idle_exit_seconds=15.0
+    )
+    assert recovery_stats["processed"] == line_count - 49
+    assert recovery_stats["duplicates_skipped"] == 1
+    print(f"First pass: windows={len(clean_df)}, late={clean_late}, dead_letter={clean_dead}")
+    print(f"Repeated replay: {replay_stats['duplicates_skipped']} duplicates")
+    print(f"Crash: exit={proc.returncode} after DB commit at Kafka offset 49")
+    print(f"Recovery: {recovery_stats['processed']} records, 1 duplicate, matches clean run")
 
     crash_df, crash_late, crash_dead = fetch_actual_from_postgres(recover_settings.postgres_dsn)
     assert compare_results(expected, crash_df, crash_late, crash_dead) == []

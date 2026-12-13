@@ -14,7 +14,7 @@ A reproducible, dockerized streaming data pipeline built with Python 3.12, `uv`,
 Deterministic Simulator (seed=42)
         │  writes JSONL (late + malformed faults injected)
         ▼
-  data/events.jsonl
+  /data/events.jsonl (Compose replay volume)
         │  replayed at configurable speed (key = sensor_id, 1 partition)
         ▼
   Apache Kafka (KRaft) ── topic: iot.sensor.temperature
@@ -26,7 +26,7 @@ Deterministic Simulator (seed=42)
    │    ├─ Watermark closed (> end + 60s) ─► PostgreSQL: late_events
    │    └─ Open / within allowance ────────► PostgreSQL: window_aggregates
    └─ Same DB transaction:
-        ├─ processed_events (event_id PK deduplication)
+        ├─ processed_events (valid event_id deduplication)
         └─ pipeline_state   (persisted event-time watermark & last offset)
 ```
 
@@ -56,25 +56,19 @@ A deterministic synthetic temperature sensor simulator ([src/iot_pipeline/simula
 | `event_time` | `datetime` | Timezone-aware ISO-8601 UTC timestamp |
 | `temperature_c` | `float` | Finite temperature reading in `[-50.0, 100.0]` °C |
 
-Default seeded run (`seed=42`, `num_events=600`, `late_rate=0.06`, `malformed_rate=0.02`):
-- `total_lines=600`
-- `valid_on_time=560`
-- `valid_late_within_allowance=15` (2.50%)
-- `valid_late_beyond_allowance=16` (2.67%) — total late = `31` (**5.17%**, meets ≥5% requirement)
-- `malformed=9` (**1.50%**, meets ≥1% requirement)
-- Independent Pandas expectations: `windows=125`, `late=16`, `dead_letter=9`
+The default 600-record stream (seed 42) has 552 on-time readings, 18 out-of-order readings within the allowance, 18 after window closure, and 12 malformed records. That is 6% out of order and 2% malformed. The simulator selects seeded, non-overlapping quotas and constructs delayed timestamps relative to the emitted watermark. Pandas and PostgreSQL agree on 125 aggregate windows, 18 late records, and 12 dead letters.
 
 ---
 
 ## Validation Rules
 
 Implemented in [src/iot_pipeline/models.py](src/iot_pipeline/models.py):
-- Valid UTF-8 bytes and valid JSON object (non-object JSON rejected).
+- Valid UTF-8 bytes and a JSON object. Blank lines, invalid encoding, and invalid JSON are quarantined.
 - Strict schema (`extra="forbid"`): no unknown fields allowed.
-- `event_id`: non-empty string (max 128 chars).
+- `event_id`: non-empty string (max 128 chars) without NUL bytes.
 - `sensor_id`: non-empty string matching `^[A-Za-z0-9._-]+$` (max 64 chars).
 - `event_time`: valid ISO-8601 timestamp **with timezone offset** (normalized to UTC).
-- `temperature_c`: finite float within `[-50.0, 100.0]`.
+- `temperature_c`: finite JSON number within `[-50.0, 100.0]`.
 
 Invalid records are **never dropped** and **never crash the consumer**; each is quarantined in `dead_letter_events` with its raw payload and explicit `failure_reason`.
 
@@ -82,15 +76,15 @@ Invalid records are **never dropped** and **never crash the consumer**; each is 
 
 ## PostgreSQL Schema
 
-Defined in [migrations/001_init.sql](migrations/001_init.sql):
+Defined in [migrations/001_init.sql](migrations/001_init.sql) and [migrations/002_separate_dead_letter_identity.sql](migrations/002_separate_dead_letter_identity.sql).
 
 | Table | Purpose | Primary / Unique Key |
 |---|---|---|
 | `window_aggregates` | Tumbling-window `event_count`, `temp_sum`, `avg_temperature` per sensor | `(sensor_id, window_start)` |
-| `processed_events` | Transactional deduplication ledger (`accepted` / `late` / `dead_letter`) | `event_id` |
+| `processed_events` | Transactional ledger for valid events (`accepted` / `late`) | `event_id` |
 | `dead_letter_events` | Malformed payloads with explicit `failure_reason` | `id` (PK), `dedup_key` (UNIQUE) |
 | `late_events` | Valid events arriving after `watermark > window_end + 60s` | `event_id` |
-| `pipeline_state` | Persisted event-time watermark & `last_offset` per consumer group | `consumer_group` |
+| `pipeline_state` | Persisted event-time watermark and last newly applied offset per consumer group | `consumer_group` |
 | `schema_migrations` | Applied SQL migrations ledger | `filename` |
 
 ---
@@ -98,7 +92,8 @@ Defined in [migrations/001_init.sql](migrations/001_init.sql):
 ## Delivery Approach
 
 - **At-least-once Kafka delivery** (`acks="all"`, `enable.idempotence=True`, `enable.auto.commit=False`).
-- **Transactional deduplication & idempotent upserts** in PostgreSQL (`processed_events` + target write + `pipeline_state` in a single transaction).
+- Python computes count, sum, and average in [windowing.py](src/iot_pipeline/windowing.py). [db.py](src/iot_pipeline/db.py) persists these absolute values with an idempotent upsert in the same transaction as the valid-event ledger and checkpoint.
+- Malformed records use the replay file SHA-256 and physical line index as their identity. Direct Kafka messages without a replay header use their Kafka coordinates. The same file can be copied or replayed at new offsets, and identical malformed lines at different positions still produce separate dead letters.
 - **Manual synchronous Kafka offset commit** strictly after `conn.commit()` succeeds.
 - See [DESIGN.md](DESIGN.md) for the full failure-mode analysis.
 
@@ -106,41 +101,53 @@ Defined in [migrations/001_init.sql](migrations/001_init.sql):
 
 ## Quick Start
 
-### 1. Start the full pipeline with Docker Compose
+### 1. Start and verify the full pipeline
 
 ```bash
 cp .env.example .env
-docker compose up --build
+docker compose up -d --build
+docker compose wait producer
+docker compose ps -a
+docker compose cp producer:/data/events.jsonl data/events.jsonl
+uv sync --python 3.12 --frozen --dev
+uv run iot-verify --replay-file data/events.jsonl
 ```
 
-Services include healthchecks (`kafka`, `postgres`, `consumer`) and named volumes (`kafka_data`, `pg_data`, `replay_data`). Both application containers run as a non-root user (`app`) built via a multi-stage `Dockerfile`.
-
-### 2. Run local checks (no Docker required)
+Kafka, PostgreSQL, and the consumer have healthchecks. The producer is a one-shot job whose exit code reports replay completion. Kafka, PostgreSQL, and the replay file use named volumes. Both application containers run as the non-root `app` user. If verification runs before the consumer drains the last messages, check the group's **LAG** and rerun once it reaches zero.
 
 ```bash
-uv sync --python 3.12 --dev
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh   --bootstrap-server kafka:9092 --describe --group iot-window-aggregator
+```
+
+Run `docker compose run --rm producer` to replay the same file again. The verifier compares every window key, count, sum, and average, and checks late and dead-letter totals. It parses the file independently of the consumer and uses Pandas for grouped aggregation.
+
+### 2. Run the same checks as CI
+
+```bash
 uv run ruff check src tests
 uv run ruff format --check src tests
 uv run pytest -m "not integration"
 ```
 
-### 3. Run independent Pandas verification, integration tests, and benchmark
+### 3. Run integration and measure throughput
 
-With Kafka and PostgreSQL running (`docker compose up -d kafka postgres`):
+Create a disposable database on the Compose PostgreSQL instance. The integration test and benchmark reset its result tables. Run each command serially.
 
 ```bash
-uv run iot-verify --replay-file data/events.jsonl
-uv run pytest -m integration
-uv run iot-benchmark --num-events 2000 --seed 42
+docker compose exec -T postgres createdb -U iot_user iot_validation
+POSTGRES_DB=iot_validation uv run pytest -s -m integration
+POSTGRES_DB=iot_validation uv run iot-benchmark --num-events 2000 --seed 42
 ```
 
-See [docs/BENCHMARK.md](docs/BENCHMARK.md) and [docs/RECOVERY.md](docs/RECOVERY.md) for the actual measured benchmark (`3,754.7 events/s` producer, `574.9 events/s` consumer) and verified crash-recovery test output.
+For a separate Compose project alongside a running stack, set `KAFKA_HOST_PORT` and `POSTGRES_HOST_PORT` when starting Compose. For host CLIs, set `KAFKA_BOOTSTRAP_SERVERS` and `POSTGRES_PORT` to those published ports. If you change the example credentials, export the matching values for host CLIs as well.
+
+In the 10,000-record trial, the producer published **16,955.0 records/s** and the consumer processed **473.4 records/s**. The benchmark publishes at full speed and then measures the consumer draining the topic. The consumer commits PostgreSQL and Kafka synchronously per record on one partition. [Benchmark](docs/BENCHMARK.md), [Recovery](docs/RECOVERY.md)
 
 ---
 
 ## Engineering Practices & CI
 
-- Feature branch workflow (`feat/streaming-pipeline`), conventional atomic commits, no force-push to `main`.
+- Feature branch workflow, conventional atomic commits, no force-push to `main`.
 - Pre-commit hooks configured in [.pre-commit-config.yaml](.pre-commit-config.yaml).
 - Pull-request-triggered GitHub Actions CI in [.github/workflows/ci.yml](.github/workflows/ci.yml) running Ruff lint, Ruff format check, and unit tests.
 - Secrets are excluded via `.gitignore`; only `.env.example` with non-production defaults is tracked.

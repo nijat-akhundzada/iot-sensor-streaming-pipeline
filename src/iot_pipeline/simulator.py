@@ -1,4 +1,4 @@
-"""Deterministic IoT temperature sensor simulator with seeded fault injection."""
+"""Deterministic IoT temperature sensor simulator with guaranteed seeded fault injection."""
 
 from __future__ import annotations
 
@@ -93,14 +93,19 @@ def generate_events(
     allowed_lateness_seconds: int = 60,
     start_time: datetime = DEFAULT_START_TIME,
 ) -> tuple[list[str], SimulationStats]:
-    """Generate deterministic JSONL lines with seeded late and malformed events.
+    """Generate deterministic JSONL lines with guaranteed seeded late and malformed quotas.
 
     Same seed and arguments always produce byte-for-byte identical output lines.
+    Uses exact quota sampling (math.ceil) so late and malformed counts never fall
+    below configured rates due to random variance, and always includes events beyond
+    allowed lateness when the stream duration supports them.
     """
     if num_events <= 0:
         raise ValueError("num_events must be positive")
     if num_sensors <= 0:
         raise ValueError("num_sensors must be positive")
+    if interval_seconds <= 0 or window_size_seconds <= 0 or allowed_lateness_seconds < 0:
+        raise ValueError("Invalid interval, window size, or allowed lateness")
     if not (0.0 <= late_rate < 1.0):
         raise ValueError("late_rate must be in [0, 1)")
     if not (0.0 <= malformed_rate < 1.0):
@@ -110,7 +115,39 @@ def generate_events(
 
     rng = random.Random(seed)
     sensors = [f"sensor-{i:03d}" for i in range(1, num_sensors + 1)]
-    base_temps = {s: 20.0 + (idx * 1.5) for idx, s in enumerate(sensors)}
+    base_temps = {s: 20.0 + ((idx % 20) * 1.5) for idx, s in enumerate(sensors)}
+    closed_threshold = window_size_seconds + allowed_lateness_seconds
+
+    target_malformed = math.ceil(num_events * malformed_rate) if malformed_rate > 0 else 0
+    target_late = math.ceil(num_events * late_rate) if late_rate > 0 else 0
+
+    all_indices = list(range(num_events))
+    malformed_indices = set(rng.sample(range(1, num_events), target_malformed))
+
+    eligible_beyond = [
+        i
+        for i in all_indices
+        if i not in malformed_indices and (i * interval_seconds) > (closed_threshold + 30)
+    ]
+    eligible_within = [
+        i for i in all_indices if i not in malformed_indices and (i * interval_seconds) > 15
+    ]
+
+    if target_late > len(eligible_within):
+        raise ValueError(
+            f"Stream is too short to inject {target_late} late events "
+            f"(only {len(eligible_within)} eligible positions)"
+        )
+
+    target_beyond = 0
+    if target_late > 0 and eligible_beyond:
+        target_beyond = min(len(eligible_beyond), max(1, target_late // 2))
+    late_beyond_indices = set(rng.sample(eligible_beyond, target_beyond))
+
+    remaining_late = target_late - target_beyond
+    within_candidates = [i for i in eligible_within if i not in late_beyond_indices]
+    late_within_indices = set(rng.sample(within_candidates, remaining_late))
+    watermark = start_time
 
     lines: list[str] = []
     valid_on_time = 0
@@ -118,41 +155,31 @@ def generate_events(
     valid_late_beyond = 0
     malformed = 0
 
-    closed_threshold = window_size_seconds + allowed_lateness_seconds
-
-    for seq in range(num_events):
+    for seq in all_indices:
         sensor_id = sensors[seq % num_sensors]
         event_id = _deterministic_event_id(seed, seq)
         stream_time = start_time + timedelta(seconds=seq * interval_seconds)
         elapsed_seconds = seq * interval_seconds
 
-        # Smooth diurnal-like wave + small deterministic noise
         wave = 3.0 * math.sin(elapsed_seconds / 300.0)
         temperature = round(base_temps[sensor_id] + wave + rng.uniform(-0.8, 0.8), 2)
 
-        roll = rng.random()
-        if roll < malformed_rate:
+        if seq in malformed_indices:
             lines.append(_build_malformed_line(rng, event_id, sensor_id, stream_time.isoformat()))
             malformed += 1
             continue
 
-        if roll < malformed_rate + late_rate and elapsed_seconds > 15:
-            # Ensure a mix of moderately late (within allowed lateness) and
-            # severely late (beyond window_size + allowed_lateness) events.
-            can_be_beyond = elapsed_seconds > closed_threshold + 30
-            if can_be_beyond and rng.random() < 0.5:
-                delay_seconds = rng.randint(
-                    closed_threshold + 20,
-                    min(closed_threshold + 180, elapsed_seconds),
-                )
-                valid_late_beyond += 1
-            else:
-                max_within = max(10, min(allowed_lateness_seconds - 5, elapsed_seconds - 1))
-                delay_seconds = rng.randint(10, max_within)
-                valid_late_within += 1
-            event_time = stream_time - timedelta(seconds=delay_seconds)
+        if seq in late_beyond_indices:
+            event_time = watermark - timedelta(seconds=closed_threshold + rng.randint(1, 180))
+            valid_late_beyond += 1
+        elif seq in late_within_indices:
+            # Even at an exact window boundary, the preceding microsecond remains
+            # admissible because window closure uses a strict greater-than check.
+            event_time = watermark - timedelta(microseconds=1)
+            valid_late_within += 1
         else:
             event_time = stream_time
+            watermark = stream_time
             valid_on_time += 1
 
         payload = {

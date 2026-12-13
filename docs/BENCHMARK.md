@@ -1,51 +1,27 @@
-# Benchmark Report
+# Throughput Benchmark
 
-## Environment
+Measured on December 13, 2026 on an Apple Silicon Mac with Docker Desktop, Kafka 3.9.0 in single-node KRaft mode, and PostgreSQL 16 on a named volume. The host ran Python 3.12.11 with confluent-kafka 2.16.2, psycopg 3.3.10, and Pandas 2.3.3. Both reported trials started after the default replay had drained.
 
-- **OS:** macOS (Docker Desktop 28.5.1, Compose v2.40.3-desktop.1)
-- **Broker:** `apache/kafka:3.9.0` (single-node KRaft, 1 partition)
-- **Database:** `postgres:16-alpine` (named volume `pg_data`)
-- **Python:** 3.12.11 (`confluent-kafka==2.16.2`, `psycopg==3.3.10`, `pydantic==2.14.4`)
-- **Student Parameters:** `M2026200602` (`mod 3 = 2`, `window_size = 120s`, `allowed_lateness = 60s`)
+## Reproduce
 
-## Measurement Command
+Use a disposable database. The benchmark truncates its result tables, then publishes at full speed to a new single-partition topic and drains it with a new consumer group. The data uses seed 42, five sensors, a five-second simulation interval, 120-second windows, and 60 seconds of allowed lateness. [Benchmark driver](../src/iot_pipeline/benchmark.py)
 
 ```bash
-.venv/bin/iot-benchmark --num-events 2000 --seed 42
+docker compose up -d --wait kafka postgres
+docker compose exec -T postgres createdb -U iot_user iot_bench
+POSTGRES_DB=iot_bench uv run iot-benchmark --num-events 2000 --seed 42
+POSTGRES_DB=iot_bench uv run iot-benchmark --num-events 10000 --seed 42
 ```
 
-## Actual Measured Results
+## Measured results
 
-| Metric | Measured Value |
-|---|---|
-| Dataset size | `2,000` events (`5` sensors, `5s` interval, `seed=42`) |
-| Valid on-time events | `1,858` |
-| Valid late (within `60s` allowance) | `57` (`2.85%`) |
-| Valid late (beyond `60s` allowance) | `51` (`2.55%`) — total late `5.40%` |
-| Malformed events (dead-lettered) | `34` (`1.70%`) |
-| **Producer publish throughput** | **`3,754.7 events/s`** (`2,000` events in `0.533s`) |
-| **Consumer end-to-end throughput** | **`574.9 events/s`** (`2,000` events in `3.479s`) |
-| Outcomes | `accepted=1915`, `late=51`, `dead_letter=34`, `duplicates_skipped=0` |
+| Records | Publish time | Producer records/s | Consumer time | Consumer records/s | Accepted / late / dead letter |
+|---:|---:|---:|---:|---:|---:|
+| 2,000 | 0.534 s | 3,747.2 | 4.935 s | 405.3 | 1,900 / 60 / 40 |
+| 10,000 | 0.590 s | 16,955.0 | 21.126 s | 473.4 | 9,500 / 300 / 200 |
 
-Raw command output:
+Both trials processed every published record with zero duplicates. The simulator injected 6% out-of-order records, half within the allowance and half after closure, plus 2% malformed records.
 
-```text
-2026-12-13 14:17:20,741 INFO Created topic iot.sensor.temperature.bench.1797151640 with 1 partition(s)
-2026-12-13 14:17:21,300 INFO Subscribed to topic=iot.sensor.temperature.bench.1797151640 group=iot-window-aggregator-bench-1797151640 window=120s allowed_lateness=60s (student=M2026200602, mod3=2)
-2026-12-13 14:17:24,778 INFO Consumer finished: {'accepted': 1915, 'late': 51, 'dead_letter': 34, 'duplicates_skipped': 0, 'processed': 2000, 'elapsed_seconds': 3.4786145420002867, 'throughput_eps': 574.9415394698925}
-Benchmark dataset: SimulationStats(total_lines=2000, valid_on_time=1858, valid_late_within_allowance=57, valid_late_beyond_allowance=51, malformed=34)
-Producer: 2000 events in 0.533s (3754.7 events/s)
-Consumer (validate + window + PG tx + sync Kafka commit): 2000 events in 3.479s (574.9 events/s)
-Outcomes: accepted=1915, late=51, dead_letter=34, duplicates_skipped=0
-```
+The publish timer includes the producer flush and broker acknowledgements. The consumer timer includes polling and group startup, validation, Python aggregation, PostgreSQL writes and synchronous Kafka offset commits. The two stages are measured separately at different dataset sizes. Each row is a single observed trial.
 
-## What Limits Throughput
-
-The producer (`3,754.7 events/s`) is **6.5× faster** than the consumer (`574.9 events/s`, `~1.74 ms/event`). The primary bottlenecks are:
-
-1. **Per-message synchronous PostgreSQL commit** (`conn.commit()` in `src/iot_pipeline/db.py` on every event).
-2. **Per-message synchronous Kafka offset commit** (`consumer.commit(message=msg, asynchronous=False)` in `src/iot_pipeline/consumer.py` on every event).
-3. **Single Kafka partition** (`KAFKA_PARTITIONS=1`), limiting active consumers in the group to one.
-4. **Multiple SQL statements per event** (`processed_events` insert, target table write, and `pipeline_state` upsert).
-
-**Highest-leverage optimization:** batch 100–500 messages per PostgreSQL transaction and commit the highest Kafka offset synchronously once per batch, preserving transactional deduplication and at-least-once recovery.
+The consumer is the slower stage. Each newly processed message requires database statements and a synchronous database commit followed by a synchronous Kafka offset commit. A single Kafka partition limits the group to one active reader. These are architectural constraints inferred from the code path. The benchmark reports whole-stage rates and does not time each operation individually. [Consumer loop](../src/iot_pipeline/consumer.py#L162), [PostgreSQL writes](../src/iot_pipeline/db.py#L195)

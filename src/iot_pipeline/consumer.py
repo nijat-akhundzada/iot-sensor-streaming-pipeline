@@ -1,4 +1,4 @@
-"""Kafka consumer with validation, tumbling windows, safe PostgreSQL sink, and manual commit."""
+"""Kafka consumer with validation, Python tumbling windows, safe sink, and manual commit."""
 
 from __future__ import annotations
 
@@ -12,8 +12,11 @@ from confluent_kafka import Consumer, KafkaError, Message
 
 from iot_pipeline.config import PipelineSettings
 from iot_pipeline.db import (
+    acquire_writer_lock,
     apply_migrations,
     connect,
+    is_event_processed,
+    load_open_windows,
     load_watermark,
     persist_dead_letter,
     persist_window_decision,
@@ -24,13 +27,22 @@ from iot_pipeline.windowing import TumblingWindowAggregator
 logger = logging.getLogger(__name__)
 
 
+def _extract_dead_letter_dedup_key(msg: Message) -> str:
+    """Use the producer's stable record_id header when present, else Kafka coordinates."""
+    headers = msg.headers() or []
+    for key, value in headers:
+        if key == "record_id" and value is not None:
+            return value.decode("utf-8", errors="replace")
+    return f"__invalid__:{msg.topic()}:{msg.partition()}:{msg.offset()}"
+
+
 def _handle_message(
     msg: Message,
     conn,
     aggregator: TumblingWindowAggregator,
     consumer_group: str,
 ) -> tuple[str, bool]:
-    """Validate, classify, and transactionally persist one Kafka message.
+    """Validate, deduplicate BEFORE mutating Python state, aggregate, and persist.
 
     Returns (outcome, newly_inserted).
     """
@@ -39,9 +51,11 @@ def _handle_message(
     validation = validate_raw_payload(raw_bytes)
 
     if validation.event is None:
+        dedup_key = _extract_dead_letter_dedup_key(msg)
         inserted = persist_dead_letter(
             conn,
             consumer_group=consumer_group,
+            dedup_key=dedup_key,
             kafka_topic=msg.topic(),
             kafka_partition=msg.partition(),
             kafka_offset=msg.offset(),
@@ -50,6 +64,11 @@ def _handle_message(
             watermark=aggregator.watermark,
         )
         return "dead_letter", inserted
+
+    # Check processed_events BEFORE mutating Python's aggregator or watermark state.
+    if is_event_processed(conn, validation.event.event_id):
+        conn.commit()
+        return "duplicate", False
 
     decision = aggregator.process(validation.event)
     inserted = persist_window_decision(
@@ -83,20 +102,30 @@ def run_consumer(
 
     conn = connect(settings.postgres_dsn)
     try:
+        acquire_writer_lock(conn)
         applied = apply_migrations(conn, settings.migrations_dir)
         if applied:
             logger.info("Applied migrations: %s", ", ".join(applied))
 
         initial_watermark = load_watermark(conn, settings.kafka_consumer_group)
+        open_windows = load_open_windows(
+            conn,
+            watermark=initial_watermark,
+            allowed_lateness_seconds=settings.window.allowed_lateness_seconds,
+        )
+        conn.commit()
         if initial_watermark is not None:
             logger.info(
-                "Recovered watermark from pipeline_state: %s", initial_watermark.isoformat()
+                "Recovered watermark=%s and %d open window(s) from PostgreSQL",
+                initial_watermark.isoformat(),
+                len(open_windows),
             )
 
         aggregator = TumblingWindowAggregator(
             window_size_seconds=settings.window.window_size_seconds,
             allowed_lateness_seconds=settings.window.allowed_lateness_seconds,
             initial_watermark=initial_watermark,
+            initial_windows=open_windows,
         )
 
         consumer = Consumer(
@@ -152,7 +181,7 @@ def run_consumer(
 
                 last_msg_time = time.perf_counter()
 
-                # 1. Validate, aggregate, and commit the PostgreSQL transaction FIRST.
+                # 1. Validate, deduplicate, aggregate in Python, and commit PostgreSQL FIRST.
                 outcome, inserted = _handle_message(
                     msg, conn, aggregator, settings.kafka_consumer_group
                 )
@@ -163,7 +192,7 @@ def run_consumer(
                     counts["duplicates_skipped"] += 1
 
                 # Optional crash-injection hook AFTER DB commit and BEFORE Kafka offset commit.
-                if crash_at > 0 and counts["processed"] == crash_at:
+                if inserted and crash_at > 0 and counts["processed"] == crash_at:
                     logger.warning(
                         "SIMULATE_CRASH_AFTER_COMMIT_AT=%d reached at offset=%d: "
                         "DB transaction committed, crashing BEFORE Kafka offset commit!",

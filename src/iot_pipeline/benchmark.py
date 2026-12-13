@@ -10,7 +10,7 @@ from pathlib import Path
 
 from iot_pipeline.config import PipelineSettings
 from iot_pipeline.consumer import run_consumer
-from iot_pipeline.db import apply_migrations, connect
+from iot_pipeline.db import acquire_writer_lock, apply_migrations, connect
 from iot_pipeline.producer import replay_file_to_kafka
 from iot_pipeline.simulator import generate_events, write_events_jsonl
 
@@ -42,6 +42,7 @@ def run_benchmark(settings: PipelineSettings, num_events: int, seed: int) -> Non
 
     conn = connect(bench_settings.postgres_dsn)
     try:
+        acquire_writer_lock(conn)
         apply_migrations(conn, bench_settings.migrations_dir)
         with conn.cursor() as cur:
             cur.execute(
@@ -76,6 +77,8 @@ def run_benchmark(settings: PipelineSettings, num_events: int, seed: int) -> Non
         pub_eps = pub_count / pub_elapsed if pub_elapsed > 0 else 0.0
 
     result = run_consumer(bench_settings, max_messages=pub_count, idle_exit_seconds=10.0)
+    if result["processed"] != pub_count:
+        raise RuntimeError(f"Benchmark consumed {result['processed']} of {pub_count} events")
     print(f"Benchmark dataset: {stats}")
     print(f"Producer: {pub_count} events in {pub_elapsed:.3f}s ({pub_eps:.1f} events/s)")
     print(
