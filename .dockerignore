@@ -1,0 +1,14 @@
+.git
+.venv
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+.env
+data/*.jsonl
+docs/
+tests/
+.github/
+.pre-commit-config.yaml
+*.md
+!README.md
