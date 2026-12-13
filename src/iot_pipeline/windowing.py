@@ -1,13 +1,16 @@
 """Pure-Python tumbling-window aggregation and event-time watermark logic.
 
 This module intentionally has zero dependencies on Kafka or PostgreSQL so it can
-be unit-tested directly without any external services.
+be unit-tested directly without any external services. Python is the authoritative
+calculator of window count, sum, and average.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from math import floor
 from typing import Literal
 
 from iot_pipeline.models import SensorEvent
@@ -20,7 +23,7 @@ def compute_window_bounds(
     if window_size_seconds <= 0:
         raise ValueError("window_size_seconds must be positive")
     utc_time = event_time.astimezone(UTC)
-    epoch_seconds = int(utc_time.timestamp())
+    epoch_seconds = floor(utc_time.timestamp())
     start_epoch = (epoch_seconds // window_size_seconds) * window_size_seconds
     window_start = datetime.fromtimestamp(start_epoch, tz=UTC)
     window_end = window_start + timedelta(seconds=window_size_seconds)
@@ -57,19 +60,22 @@ class WindowDecision:
     window_start: datetime
     window_end: datetime
     watermark_at_arrival: datetime
-    accumulator: WindowAccumulator | None
+    event_count: int | None = None
+    temp_sum: float | None = None
+    avg_temperature: float | None = None
 
 
 class TumblingWindowAggregator:
-    """Stateful tumbling-window aggregator with watermark and allowed lateness.
+    """Stateful tumbling-window aggregator with watermark, allowed lateness, and eviction.
 
     Rule:
       - Watermark W is the maximum event_time observed among accepted events.
       - A window [window_start, window_end) is closed when:
             W > window_end + allowed_lateness
+      - Closed windows are evicted from memory whenever the watermark advances so
+        in-memory state remains bounded to active open windows.
       - Events for closed windows are classified as "late" and never mixed into
         window aggregates.
-      - Events within allowed lateness update their target window aggregate.
     """
 
     def __init__(
@@ -77,6 +83,7 @@ class TumblingWindowAggregator:
         window_size_seconds: int,
         allowed_lateness_seconds: int,
         initial_watermark: datetime | None = None,
+        initial_windows: Iterable[WindowAccumulator] | None = None,
     ) -> None:
         if window_size_seconds <= 0:
             raise ValueError("window_size_seconds must be positive")
@@ -89,6 +96,18 @@ class TumblingWindowAggregator:
             initial_watermark.astimezone(UTC) if initial_watermark is not None else None
         )
         self.windows: dict[tuple[str, datetime], WindowAccumulator] = {}
+        if initial_windows is not None:
+            for acc in initial_windows:
+                ws = acc.window_start.astimezone(UTC)
+                we = acc.window_end.astimezone(UTC)
+                if not self.is_window_closed(we):
+                    self.windows[(acc.sensor_id, ws)] = WindowAccumulator(
+                        sensor_id=acc.sensor_id,
+                        window_start=ws,
+                        window_end=we,
+                        event_count=acc.event_count,
+                        temp_sum=acc.temp_sum,
+                    )
 
     def is_window_closed(self, window_end: datetime) -> bool:
         """Return True iff the current watermark has passed window_end + allowed_lateness."""
@@ -96,8 +115,17 @@ class TumblingWindowAggregator:
             return False
         return self.watermark > (window_end + self._allowed_lateness)
 
+    def evict_closed_windows(self) -> int:
+        """Remove all closed windows from in-memory state and return eviction count."""
+        closed_keys = [
+            key for key, acc in self.windows.items() if self.is_window_closed(acc.window_end)
+        ]
+        for key in closed_keys:
+            del self.windows[key]
+        return len(closed_keys)
+
     def process(self, event: SensorEvent) -> WindowDecision:
-        """Evaluate one validated event and update watermark/window state if accepted."""
+        """Evaluate one validated, non-duplicate event and update Python state."""
         window_start, window_end = compute_window_bounds(event.event_time, self.window_size_seconds)
         watermark_before = self.watermark if self.watermark is not None else event.event_time
 
@@ -108,11 +136,11 @@ class TumblingWindowAggregator:
                 window_start=window_start,
                 window_end=window_end,
                 watermark_at_arrival=watermark_before,
-                accumulator=None,
             )
 
         if self.watermark is None or event.event_time > self.watermark:
             self.watermark = event.event_time
+            self.evict_closed_windows()
 
         key = (event.sensor_id, window_start)
         accumulator = self.windows.get(key)
@@ -132,5 +160,7 @@ class TumblingWindowAggregator:
             window_start=window_start,
             window_end=window_end,
             watermark_at_arrival=watermark_before,
-            accumulator=accumulator,
+            event_count=accumulator.event_count,
+            temp_sum=accumulator.temp_sum,
+            avg_temperature=accumulator.avg_temperature,
         )
