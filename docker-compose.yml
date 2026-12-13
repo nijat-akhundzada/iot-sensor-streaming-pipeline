@@ -1,0 +1,118 @@
+services:
+  kafka:
+    image: apache/kafka:3.9.0
+    hostname: kafka
+    ports:
+      - "29092:29092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://kafka:9093,PLAINTEXT_HOST://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-iot_pipeline}
+      POSTGRES_USER: ${POSTGRES_USER:-iot_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-iot_local_dev_password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-iot_user} -d ${POSTGRES_DB:-iot_pipeline}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  consumer:
+    build: .
+    command: ["iot-consume"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      STUDENT_NAME: ${STUDENT_NAME:-Nijat Akhundzada}
+      STUDENT_ID: ${STUDENT_ID:-M2026200602}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-iot.sensor.temperature}
+      KAFKA_PARTITIONS: ${KAFKA_PARTITIONS:-1}
+      KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-iot-window-aggregator}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-iot_pipeline}
+      POSTGRES_USER: ${POSTGRES_USER:-iot_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-iot_local_dev_password}
+      MIGRATIONS_DIR: /app/migrations
+      SIMULATE_CRASH_AFTER_COMMIT_AT: ${SIMULATE_CRASH_AFTER_COMMIT_AT:-0}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import psycopg, os; psycopg.connect(host=os.environ[\"POSTGRES_HOST\"], port=os.environ[\"POSTGRES_PORT\"], dbname=os.environ[\"POSTGRES_DB\"], user=os.environ[\"POSTGRES_USER\"], password=os.environ[\"POSTGRES_PASSWORD\"]).close()'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  producer:
+    build: .
+    command:
+      - iot-produce
+      - --replay-file
+      - /data/events.jsonl
+      - --replay-speed
+      - ${REPLAY_SPEED:-60.0}
+      - --seed
+      - ${SIMULATION_SEED:-42}
+      - --num-events
+      - ${SIMULATION_EVENTS:-600}
+      - --num-sensors
+      - ${SIMULATION_SENSORS:-5}
+      - --interval-seconds
+      - ${SIMULATION_INTERVAL_SECONDS:-5}
+      - --late-rate
+      - ${SIMULATION_LATE_RATE:-0.06}
+      - --malformed-rate
+      - ${SIMULATION_MALFORMED_RATE:-0.02}
+    depends_on:
+      kafka:
+        condition: service_healthy
+      consumer:
+        condition: service_started
+    environment:
+      STUDENT_NAME: ${STUDENT_NAME:-Nijat Akhundzada}
+      STUDENT_ID: ${STUDENT_ID:-M2026200602}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-iot.sensor.temperature}
+      KAFKA_PARTITIONS: ${KAFKA_PARTITIONS:-1}
+    volumes:
+      - replay_data:/data
+    restart: "no"
+
+volumes:
+  kafka_data:
+  pg_data:
+  replay_data:
